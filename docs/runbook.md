@@ -123,4 +123,11 @@ make lint
 docker compose logs -f grafana mlflow
 ```
 
-<!-- TODO (Student): Add notes on any port conflicts, Feast S3 registry debugging, or Grafana alert reload steps you encountered. -->
+### Notes from running the stack (Windows 11, Docker Desktop)
+
+- **No host Python or Java needed.** Every task runs inside `spark-jupyter`; use `.\scripts\run.ps1 -Task <task>` without GNU `make`.
+- **Git Bash rewrites paths.** In Git Bash, `docker compose exec ... /tmp/x` or `-w /opt/...` becomes a Windows path; prefix the command with `MSYS_NO_PATHCONV=1` (PowerShell is not affected).
+- **Spark 3.5 cannot read nanosecond Parquet timestamps.** Write test Parquets with `coerce_timestamps="us"` (the seeder already does).
+- **Training takes ~4 minutes**, most of it the Feast point-in-time join. Re-running it is safe: an equal challenger never moves `@champion`.
+- **Grafana alerts** are evaluated every 10 s with `max()` over every pushed batch, so a batch stays "firing" until its Pushgateway group is deleted (see the Milestone 4 section). Provisioned rules and the dashboard reload on `docker compose restart grafana`.
+- **Grafana password.** `GRAFANA_ADMIN_PASSWORD` only applies when the `grafana-data` volume is first created. If the password was changed in the UI, the new one persists across restarts; reset it with `docker compose exec grafana grafana cli admin reset-admin-password <new>`.

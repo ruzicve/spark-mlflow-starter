@@ -30,28 +30,26 @@ flowchart LR
 
 ## 2. Feast Point-in-Time Join & Leakage Prevention (Milestone 1)
 
-<!-- TODO: Document:
-1. Rolling window definitions (`7d` and `30d` window boundaries in PySpark) and why `rowsBetween` / `rangeBetween` avoids future leakage.
-2. Entity key (`emp_id`), `timestamp_field` (`event_timestamp`), and `created_timestamp_column` configuration in `feature_repo/features.py`.
-3. How `store.get_historical_features()` performs point-in-time joins when training on `T0`.
--->
+1. **Rolling windows (`src/common/features.py`, shared by training and inference).** Windows are `Window.partitionBy("emp_id").orderBy("event_timestamp")` with `rowsBetween(-6, 0)` (7d) and `rowsBetween(-29, 0)` (30d). There is one snapshot per employee per day, so 7 / 30 rows are 7 / 30 calendar days. The upper bound is `currentRow`, so a row only ever aggregates itself and earlier days: no future value can leak into a feature.
+2. **Feast definitions (`feature_repo/features.py`).** Entity `emp_id` (join key `emp_id`, string). `FileSource` on MinIO with `timestamp_field="event_timestamp"` and `created_timestamp_column="created_timestamp"` (set to the build time, used to break ties between rows with the same event time). FeatureView `employee_churn_features` with 18 fields, TTL 365 days, `online=True`.
+3. **Point-in-time join.** `02_train_model.py` passes an entity dataframe (`emp_id`, `event_timestamp`, label) to `store.get_historical_features()`. For each entity row Feast takes the latest feature row with `event_timestamp <=` the entity timestamp (and within the TTL), so the label row never sees features from its own future. `01_build_features.py` also materialises the latest values to Redis for online lookups.
 
 - **Offline Store URI:** `s3://feast-offline/features/employee_churn_features.parquet`
 - **Online Store:** Redis (`redis:6379`)
-- **Rolling Features Implemented:** <!-- TODO -->
+- **Rolling Features Implemented:** `avg_daily_hours_7d`, `avg_daily_hours_30d`, `overtime_days_7d` (days with `daily_hours > 9`), `weekend_work_days_30d`, `avg_billable_ratio_30d`.
 
 ---
 
 ## 3. Experiment Comparison & Champion Promotion Policy (Milestone 2)
 
-<!-- TODO: Summarize your model comparison from `notebooks/sandbox.ipynb` and your automated promotion rule in `src/02_train_model.py`. -->
+Both families run in the same scikit-learn pipeline (median imputation, one-hot categoricals) on the Feast training frame, split strictly by time: train < `2026-05-15` <= validation (158,434 / 52,617 rows, 1.42% / 1.93% positives). Each model's decision threshold is tuned for profit on the last weeks of the training window, never on validation. `notebooks/sandbox.ipynb` holds the exploration; `src/02_train_model.py` is the automated version. Business Profit = TP x EUR 13,000 - FP x EUR 2,000.
 
 | Model | Temporal Split Cutoff | Validation ROC-AUC | Validation F1 | Business Profit (EUR) | Promoted to `@champion`? |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Logistic Regression (Baseline) | `2026-05-15` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
-| LightGBM (Challenger) | `2026-05-15` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
+| Logistic Regression (Baseline) | `2026-05-15` | `0.858` | `0.213` | `478,000` (TP 414, FP 2,452) | No |
+| LightGBM (Challenger) | `2026-05-15` | `0.823` | `0.301` | **`2,459,000`** (TP 247, FP 376) | **Yes, version 1** |
 
-- **Promotion Gate Logic:** <!-- TODO: Describe which metric decides promotion and how MlflowClient handles missing initial @champion -->
+- **Promotion Gate Logic:** Business Profit on the validation window decides; on an exact tie the higher ROC-AUC wins, and an equal challenger never replaces the champion (re-running training is idempotent). The current `@champion` is re-scored on the same validation window before comparing. If `MlflowClient().get_model_version_by_alias()` raises because no `@champion` exists yet, the best candidate is promoted directly (`set_registered_model_alias`). LightGBM wins on profit despite the lower ROC-AUC because it is far more precise at the profit-tuned threshold (40% vs 14% precision), and each false alarm costs EUR 2,000.
 
 ---
 
@@ -111,6 +109,7 @@ Grafana: for T1 alone both alert rules stay `Normal`; after T2 is pushed, **Data
 
 ### Grafana Dashboard Screenshots
 
-<!-- TODO: Save compressed PNG screenshots under `docs/images/` and link them below. -->
-- **Healthy Batch (`T1_normal`):** `<!-- TODO: add screenshot link -->` (push T1 only, see `docs/runbook.md`)
-- **Drift & DQ Alert (`T2_drift`):** `<!-- TODO: add screenshot link -->`
+Saved under `docs/images/` (steps to reproduce both states are in `docs/runbook.md`, Milestone 4 section):
+
+- **Healthy Batch (`T1_normal`):** [`docs/images/grafana_T1_normal.png`](./images/grafana_T1_normal.png): status STABLE, low PSI, no alert firing.
+- **Drift & DQ Alert (`T2_drift`):** [`docs/images/grafana_T2_drift.png`](./images/grafana_T2_drift.png): DRIFT status, Dataset Drift Detected and Upstream eNPS Missing Values Spike firing.
