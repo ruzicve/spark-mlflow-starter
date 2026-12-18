@@ -111,5 +111,12 @@ Grafana: for T1 alone both alert rules stay `Normal`; after T2 is pushed, **Data
 
 Saved under `docs/images/` (steps to reproduce both states are in `docs/runbook.md`, Milestone 4 section):
 
-- **Healthy Batch (`T1_normal`):** [`docs/images/grafana_T1_normal.png`](./images/grafana_T1_normal.png): status STABLE, low PSI, no alert firing.
-- **Drift & DQ Alert (`T2_drift`):** [`docs/images/grafana_T2_drift.png`](./images/grafana_T2_drift.png): DRIFT status, Dataset Drift Detected and Upstream eNPS Missing Values Spike firing.
+- **Healthy Batch (`T1_normal`):** only T1 pushed: status STABLE, drifted share 11.8%, prediction PSI 0.087, eNPS missing 0%, both alert rules `Normal`.
+
+  ![Grafana dashboard, T1 only](./images/grafana_T1_normal.png)
+  ![Alert rules, T1 only](./images/grafana_alerts_T1_normal.png)
+
+- **Drift & DQ Alert (`T2_drift`):** T1 and T2 pushed: T2 shows DRIFT ALERT, drifted share 23.5%, prediction PSI 0.131, eNPS missing 15.0%; **Dataset Drift Detected** and **Upstream eNPS Missing Values Spike** are `Firing`.
+
+  ![Grafana dashboard, T1 and T2](./images/grafana_T2_drift.png)
+  ![Alert rules, T2 firing](./images/grafana_alerts_T2_drift.png)
