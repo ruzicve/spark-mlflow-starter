@@ -72,6 +72,26 @@ make monitor
 
 *(On Windows without GNU `make`, substitute `.\scripts\run.ps1 -Task <task>`.)*
 
+### Milestone 4: viewing and re-running drift monitoring
+
+- `make infer` also writes `data/predictions_T0_reference.parquet` (T0 scored by the same `@champion`), which `make monitor` uses as the reference so prediction drift can be measured. Re-run `make infer` after every new champion.
+- HTML reports: `reports/drift_T1_normal.html`, `reports/drift_T2_drift.html` (open in a browser).
+- Grafana: `http://localhost:3000` → Dashboards → *MLOps Monitoring* → **CorpTech Churn MLOps — Drift & Data Quality Monitor**. Alert state: Alerting → Alert rules.
+- Dry run without touching Pushgateway or Postgres: add `--no-publish` to `src/04_drift_monitoring.py`.
+- The alert rules use `max()` over all pushed batches, so once `T2_drift` is pushed they stay firing. To capture the healthy `T1_normal` screenshot, remove the T2 group and wait ~10 s for the next evaluation:
+
+```bash
+curl -X DELETE http://localhost:9091/metrics/job/corptech_churn_drift/batch/T2_drift
+# re-push T2 afterwards with the second command of `make monitor`
+```
+
+```bash
+# Latest values per batch and the audit table
+curl -fsS http://localhost:9091/metrics | grep '^mlops_'
+docker compose exec -T postgres psql -U mlops -d mlops_monitoring -c \
+  "SELECT batch_name, dataset_drift_detected, round(max_feature_psi::numeric, 3) AS max_psi, round(enps_missing_ratio::numeric, 3) AS enps_null, evaluated_at FROM drift_runs ORDER BY id;"
+```
+
 ---
 
 ## 4. Service Endpoints & Default Credentials

@@ -57,19 +57,60 @@ flowchart LR
 
 ## 4. Drift Monitoring, Alert Thresholds & Incident Diagnosis (Milestones 3–4)
 
-<!-- TODO: Document your findings when comparing T0 vs T1_normal and T0 vs T2_drift:
-1. Observed PSI values, drifted feature share, and missing-value ratios for T1 vs T2.
-2. Why `03_batch_inference.py` still succeeds without throwing an exception on T2, yet produces shifted predictions.
-3. Recommended remediation steps (upstream DQ gate, retraining vs fixing upstream pipeline).
--->
+`src/04_drift_monitoring.py` compares each scored batch against **T0 scored by the same `@champion`** (`data/predictions_T0_reference.parquet`, written by `make infer`), so `prediction_proba` has a baseline. It monitors the 16 raw input columns plus `prediction_proba` with one Evidently 0.7 report (`DataDriftPreset(method="psi")`, `ValueDrift(prediction_proba)`, `MissingValueCount(enps_score)`), pushes the gauges to the Pushgateway (`job=corptech_churn_drift`, `batch=<name>`) and writes one row per run to `drift_runs`.
+
+**Alert rule (`mlops_dataset_drift_detected = 1`)** fires when any of these holds:
+
+| Trigger | Threshold | Why |
+| :--- | :---: | :--- |
+| Share of drifted columns (each PSI ≥ 0.1, Evidently's default) | ≥ 0.30 | broad dataset drift |
+| PSI on `prediction_proba` | ≥ 0.20 | prediction drift |
+| PSI of any single non-calendar input | ≥ 0.25 | the standard "significant shift" PSI cut-off |
+
+The third trigger is needed: T2's `daily_hours` PSI is 4.4, yet it is only 4 of 17 columns (share 0.235), so a share-only rule never alerts. `tenure_years` and `months_since_promotion` are excluded from that trigger because they grow with the calendar by construction: any batch after the reference window shifts them (T1 already has PSI 0.23 and 0.71). They are still pushed to Grafana and counted in the drifted share.
+
+### Results (run 2026-12-18, champion = `corptech_employee_churn` v1, LightGBM)
 
 | Batch | Dataset Drift Detected | Drifted Features Share | Prediction Drift PSI | `enps_score` Missing Ratio | Mean `daily_hours` | Mean Predicted Churn Prob |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `T1_normal` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
-| `T2_drift` | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
+| `T1_normal` | `0` (STABLE) | `0.118` (2/17) | `0.087` | `0.000` | `5.283` | `0.0741` |
+| `T2_drift` | `1` (DRIFT) | `0.235` (4/17) | `0.131` | `0.150` (3,117 NULLs) | `7.396` | `0.0496` |
+
+| Feature PSI vs T0 | `T1_normal` | `T2_drift` |
+| :--- | :---: | :---: |
+| `daily_hours` | `0.0043` | **`4.4115`** |
+| `months_since_promotion` | `0.7051` | `0.7051` |
+| `tenure_years` | `0.2331` | `0.2331` |
+| every other input | `< 0.013` | `< 0.013` |
+
+Grafana: for T1 alone both alert rules stay `Normal`; after T2 is pushed, **Dataset Drift Detected** and **Upstream eNPS Missing Values Spike** are both `Firing`. The numbers match `docs/SANITY_CHECKS.md` Checkpoint 6 (`daily_hours` PSI 0.0043 / 4.4115, 3,117 NULLs).
+
+### Diagnosis
+
+1. **Covariate shift in `daily_hours` (+40%, mean 5.28 → 7.40 h).** This is the real drift. It also flows into the rolling features (`avg_daily_hours_7d/30d`, `overtime_days_7d`).
+2. **Upstream data-quality bug: 15% of `enps_score` is NULL.** The eNPS PSI itself barely moves (0.011) because PSI is computed on the values that are present, which is exactly why the missing-value metric and its separate alert exist.
+3. **Cold-start rolling windows (a pipeline artefact, not drift).** T2 starts on 1 August and no July data precedes it in the history table (T0 ends 30 June, so Milestone 3's 29-day warm-up finds nothing). Every 7d/30d window in early August is built from only a few days, so counts such as `weekend_work_days_30d` collapse (mean 0.17 vs 0.51) and `avg_daily_hours_30d` sees only the inflated August hours. To separate this from the real drift, T2 was re-scored with T1 as warm-up history (`--history data/raw_T1_prod_normal.parquet`, diagnostic only, not pushed):
+
+   | T2 scoring | Mean predicted prob | Prediction PSI | Flagged rows |
+   | :--- | :---: | :---: | :---: |
+   | Cold windows (pipeline as run) | `0.0496` | `0.131` | `0.38%` |
+   | Warm windows (T1 history) | `0.0785` | `0.078` | `0.98%` |
+
+   So most of T2's prediction shift, and the *drop* in predicted churn, comes from the cold start, not from the drift. With warm windows the champion barely reacts to +40% hours: prediction PSI stays under every threshold. That is the main lesson of this milestone: **monitoring predictions alone would have missed T2**; the alert comes from input PSI and the missing-value check.
+
+**Why `03_batch_inference.py` does not fail on T2.** The champion is a scikit-learn pipeline with `SimpleImputer(strategy="median")` in front of the classifier, and the batch matches the registered signature (same columns, float64 dtypes, NULLs as NaN). The 3,117 NULL eNPS rows are silently filled with the T0 median and the shifted hours are valid numbers, so scoring succeeds and returns plausible-looking but shifted probabilities. Nothing in the inference path checks distributions; that is the job of Milestone 4.
+
+**Caveat on the reference.** The T0 reference is scored in-sample (the model was trained on most of T0), so its probabilities are a little sharper than on unseen data (3.2% flagged on T0 vs 0.6% on T1). This inflates prediction PSI slightly for every batch (T1 = 0.087). A cleaner reference would be the validation window only (from 2026-05-15) or out-of-fold scores.
+
+### Remediation
+
+1. **Fix upstream first, do not retrain on broken data.** Add a data-quality gate before scoring that blocks the batch (or marks its predictions untrusted) when `enps_score` NULLs exceed 5%, and raise it with the survey ingestion owners. Retraining on T2 would teach the model that missing eNPS is normal.
+2. **Fix the warm-up gap.** Production scoring must read the last 29 days of snapshots from the feature store (or the previous production batch), not just the T0 table, so rolling windows are never cold. The 30d features should also be NULL, not a partial average, until a window is full.
+3. **Confirm the `daily_hours` shift is real** (e.g. a new timesheet policy vs a unit or ingestion bug). If real and persistent, collect labels for August, retrain on a window that includes it, and promote only through the Milestone 2 gate.
+4. **Keep the alert useful:** keep calendar features out of the trigger, and re-baseline the reference after each retrain.
 
 ### Grafana Dashboard Screenshots
 
 <!-- TODO: Save compressed PNG screenshots under `docs/images/` and link them below. -->
-- **Healthy Batch (`T1_normal`):** `<!-- TODO: add screenshot link -->`
+- **Healthy Batch (`T1_normal`):** `<!-- TODO: add screenshot link -->` (push T1 only, see `docs/runbook.md`)
 - **Drift & DQ Alert (`T2_drift`):** `<!-- TODO: add screenshot link -->`
