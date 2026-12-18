@@ -14,7 +14,8 @@ Pipeline:
    and a pyfunc model with an `infer_signature(...)` input/output schema to MLflow.
 6. Champion gate: re-score the current `models:/<model_name>@<champion_alias>` on the same
    validation window; register the best candidate and move `@champion` to it only if it earns
-   strictly more Business Profit (EUR).
+   strictly more Business Profit (EUR) (exact tie: higher ROC-AUC). A rejected challenger's run
+   stays logged in MLflow, but `@champion` does not move.
 """
 
 from __future__ import annotations
@@ -138,6 +139,23 @@ def train_candidate(
     return Candidate(family, run.info.run_id, info.model_uri, threshold, metrics)
 
 
+def should_promote(challenger: dict, champion: dict | None) -> tuple[bool, str]:
+    """Champion gate rule: higher Business Profit wins; on an exact tie, higher ROC-AUC wins.
+
+    An equal challenger never replaces the champion, so re-running training on the same data
+    keeps `@champion` where it is.
+    """
+    if champion is None:
+        return True, "no existing champion"
+    c_profit, k_profit = challenger[PRIMARY_METRIC], champion[PRIMARY_METRIC]
+    reason = f"challenger EUR {c_profit:,.0f} vs champion EUR {k_profit:,.0f}"
+    if c_profit != k_profit:
+        return c_profit > k_profit, reason
+    c_auc, k_auc = challenger["roc_auc"], champion["roc_auc"]
+    reason += f" (tie; ROC-AUC {c_auc:.4f} vs {k_auc:.4f})"
+    return c_auc > k_auc, reason
+
+
 def score_champion(model_name: str, alias: str, split) -> tuple[str | None, dict | None]:
     """Re-evaluate the current @champion on this validation window (None if no champion)."""
     import mlflow
@@ -166,17 +184,9 @@ def champion_gate(candidate: Candidate, model_name: str, alias: str, split) -> b
     client = MlflowClient()
     champ_version, champ_metrics = score_champion(model_name, alias, split)
     challenger_profit = candidate.metrics[PRIMARY_METRIC]
-
-    if champ_metrics is None:
-        promote = True
-        reason = "no existing champion"
-    else:
-        champion_profit = champ_metrics[PRIMARY_METRIC]
-        promote = challenger_profit > champion_profit
-        reason = (
-            f"challenger EUR {challenger_profit:,.0f} vs champion v{champ_version} "
-            f"EUR {champion_profit:,.0f}"
-        )
+    promote, reason = should_promote(candidate.metrics, champ_metrics)
+    if champ_version is not None:
+        reason = reason.replace("champion", f"champion v{champ_version}", 1)
 
     with mlflow.start_run(run_id=candidate.run_id):
         mlflow.set_tag("champion_gate", "promoted" if promote else "rejected")
